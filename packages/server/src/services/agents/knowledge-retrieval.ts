@@ -12,6 +12,7 @@ import {
   type AgentContext,
   type AgentResult,
 } from "@marinara-engine/shared";
+import { settleAgentJobsWithConcurrencyLimit } from "./agent-concurrency.js";
 import type { BaseLLMProvider } from "../llm/base-provider.js";
 import { executeAgent, type AgentExecConfig } from "./agent-executor.js";
 
@@ -86,13 +87,13 @@ function chunkText(text: string, maxTokens: number): string[] {
  *
  * If the source material fits the agent's context budget, runs a single pass.
  * Otherwise, splits into chunks and runs:
- *   - N extraction passes (one per chunk)
- *   - 1 final consolidation pass that merges all extractions
+ *   - Parallel extraction calls, within the connection's limit of up to 16
+ *   - The final chunk, which also consolidates prior extractions
  *
  * Returns the standard AgentResult with type "context_injection".
  */
 export async function executeKnowledgeRetrieval(
-  config: AgentExecConfig,
+  config: AgentExecConfig & { maxParallelJobs?: number },
   baseContext: AgentContext,
   provider: BaseLLMProvider,
   model: string,
@@ -122,60 +123,50 @@ export async function executeKnowledgeRetrieval(
 
   // ── Multi-pass: split into chunks ──
   const chunks = chunkText(sourceMaterial, contextBudget);
-  const extractions: string[] = [];
-  let consolidatedText: string | null = null;
+  const startedAt = Date.now();
+  const finalIndex = chunks.length - 1;
+  const concurrency = baseContext.sequentialExecution ? 1 : Math.min(16, config.maxParallelJobs ?? 1);
   let totalTokens = 0;
-  let totalDuration = 0;
   const failures: string[] = [];
 
-  for (let i = 0; i < chunks.length; i++) {
-    const isLastChunk = i === chunks.length - 1;
-    // The final chunk runs as a consolidation pass only when earlier chunks
-    // produced extractions to merge (so it receives `_previousExtractions`).
-    const isConsolidationPass = isLastChunk && extractions.length > 0;
-    const chunkContext: AgentContext = {
-      ...baseContext,
-      memory: {
-        ...baseContext.memory,
-        _sourceMaterial: chunks[i]!,
-        _chunkInfo: { current: i + 1, total: chunks.length },
-        ...(isConsolidationPass ? { _previousExtractions: extractions } : {}),
+  const runChunk = (source: string, index: number, previousExtractions: string[] = []) =>
+    executeAgent(
+      config,
+      {
+        ...baseContext,
+        memory: {
+          ...baseContext.memory,
+          _sourceMaterial: source,
+          _chunkInfo: { current: index + 1, total: chunks.length },
+          ...(previousExtractions.length > 0 ? { _previousExtractions: previousExtractions } : {}),
+        },
       },
-    };
+      provider,
+      model,
+    );
 
-    const result = await executeAgent(config, chunkContext, provider, model);
+  const readExtraction = (result: AgentResult, index: number): string | null => {
     totalTokens += result.tokensUsed;
-    totalDuration += result.durationMs;
-
     if (!result.success) {
-      failures.push(result.error || `chunk ${i + 1} failed`);
-      continue;
+      failures.push(result.error || `chunk ${index + 1} failed`);
+      return null;
     }
+    const text = typeof result.data === "string" ? result.data : ((result.data as { text?: string })?.text ?? "");
+    return text && text !== "No relevant information found." ? text : null;
+  };
 
-    if (result.success && result.data) {
-      const text = typeof result.data === "string" ? result.data : ((result.data as { text?: string })?.text ?? "");
-      if (text && text !== "No relevant information found.") {
-        if (isConsolidationPass) {
-          // The consolidation pass already merged every prior extraction with the
-          // final chunk; track its output explicitly so we return it alone instead
-          // of re-injecting the partials it absorbed.
-          consolidatedText = text;
-        } else {
-          extractions.push(text);
-        }
-      }
-    }
-  }
+  // The worker pool returns results in source order even if requests finish out of order.
+  const partialResults = await settleAgentJobsWithConcurrencyLimit(chunks.slice(0, finalIndex), concurrency, runChunk);
+  const extractions = partialResults.flatMap((result, index) => {
+    if (result.status === "rejected") throw result.reason;
+    const text = readExtraction(result.value, index);
+    return text ? [text] : [];
+  });
 
-  // Prefer the consolidated output when the final consolidation pass produced text.
-  // Only fall back to concatenating the raw partial extractions when the
-  // consolidation pass itself produced nothing (or never ran) — so we neither drop
-  // earlier results nor double-inject facts the consolidation already merged. This
-  // covers the case where a middle chunk returned "No relevant information found.":
-  // `extractions.length < chunks.length` no longer forces a partial concatenation
-  // that would duplicate the facts the final pass already consolidated.
-  const finalText =
-    consolidatedText && consolidatedText.length > 0 ? consolidatedText : extractions.filter(Boolean).join("\n\n");
+  // Keep the final chunk and consolidation together, as in the sequential scan.
+  const finalResult = await runChunk(chunks[finalIndex]!, finalIndex, extractions);
+  const finalText = readExtraction(finalResult, finalIndex) ?? extractions.join("\n\n");
+
   const failedPasses = failures.length;
   return {
     agentId: config.id,
@@ -183,7 +174,7 @@ export async function executeKnowledgeRetrieval(
     type: "context_injection",
     data: { text: finalText },
     tokensUsed: totalTokens,
-    durationMs: totalDuration,
+    durationMs: Date.now() - startedAt,
     success: failedPasses === 0,
     error:
       failedPasses > 0
